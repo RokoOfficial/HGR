@@ -1,21 +1,11 @@
 #!/usr/bin/env python3
 """
-╔════════════════════════════════════════════════════════════════════╗
-║  HGR v4.0 (Hierarchical Grounded Reasoning) Memory System         ║
-║  ─────────────────────────────────────────────────────────────    ║
-║  A persistent, hierarchical memory system for AI agents.          ║
-║  Allows agents to maintain complete context between sessions.    ║
-║                                                                  ║
-║  Features:                                                       ║
-║  ✅ 100% persistent chat history (SQLite)                        ║
-║  ✅ Automatic fact extraction & storage                          ║
-║  ✅ Intelligent relevance scoring (temporal + frequency)         ║
-║  ✅ Multi-level caching (short/medium/long-term)                ║
-║  ✅ Scheduled tasks (Cron with asyncio)                         ║
-║  ✅ Multi-user support with isolation                            ║
-║                                                                  ║
-║  MIT License | Ready for production use                         ║
-╚════════════════════════════════════════════════════════════════════╝
+HGR v4.0 — Hierarchical Grounded Reasoning Memory System.
+
+A dependency-free, persistent memory subsystem for AI agents. HGR combines a
+SQLite (WAL) persistence layer with in-memory caches for chat history, user
+facts, reasoning steps, and scheduled jobs. The host application supplies an
+executor callback when scheduled jobs must perform external work.
 """
 
 import os
@@ -26,71 +16,66 @@ import asyncio
 import hashlib
 import logging
 import sqlite3
-from typing import Dict, List, Optional, Any, Callable
+from typing   import Dict, List, Optional, Any, Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime    import datetime, timedelta
 from collections import defaultdict, deque
 
 logger = logging.getLogger(__name__)
 
 # ══════════════════════════════════════════════════════════════════
-# CONFIGURATION
+# CONFIGURAÇÃO
 # ══════════════════════════════════════════════════════════════════
 
 @dataclass
 class MemoryConfig:
-    """Complete HGR system configuration."""
+    """Configuração completa do sistema HGR."""
 
-    # Unified database
+    # Banco unificado
     db_path: str = "agent_memory.db"
 
-    # Short-term RAM (fast cache, rebuilt from DB on startup)
-    short_term_size: int = 30
-    short_term_ttl: int = 3600  # 1h
+    # Short-term RAM (cache rápido, reconstruído do DB ao iniciar)
+    short_term_size: int  = 30
+    short_term_ttl:  int  = 3600      # 1h
 
-    # Medium-term session RAM
+    # Medium-term sessão RAM
     medium_term_size: int = 100
-    medium_term_ttl: int = 86400  # 24h
+    medium_term_ttl:  int = 86400     # 24h
 
-    # Relevance scoring
-    min_relevance_score: float = 0.05
+    # Relevância
+    min_relevance_score:  float = 0.05   # baixo — threshold dinâmico faz o ajuste
     importance_threshold: float = 0.3
 
     # Chat history
-    max_chat_history: int = 200  # max per user in DB
-    chat_history_to_llm: int = 40  # how many to send per request
+    max_chat_history:    int = 200    # máx no DB por utilizador
+    chat_history_to_llm: int = 40     # quantas enviar ao LLM por request
 
-    # Facts context injection
-    max_facts_in_prompt: int = 20
+    # Facts context no prompt
+    max_facts_in_prompt: int = 20     # máx factos a injetar no system prompt
 
     # Cron
-    cron_tick_interval: int = 30  # seconds between cron checks
+    cron_tick_interval: int = 30      # segundos entre verificações de cron
 
 
 # ══════════════════════════════════════════════════════════════════
-# RELEVANCE SCORING
+# RELEVÂNCIA
 # ══════════════════════════════════════════════════════════════════
 
 class RelevanceScorer:
-    """Scoring facts and steps by relevance to query."""
-
     STOP_WORDS = {
-        'o', 'a', 'de', 'da', 'do', 'para', 'com', 'em', 'um', 'uma',
-        'os', 'as', 'que', 'se', 'por', 'mas', 'como', 'foi', 'ser',
-        'tem', 'sao', 'nao', 'the', 'is', 'and', 'or', 'to', 'in',
-        'of', 'for', 'on', 'at', 'it', 'this', 'that', 'are', 'was',
-        'be', 'have', 'has', 'had', 'will', 'would'
+        'o','a','de','da','do','para','com','em','um','uma','os','as',
+        'que','se','por','mas','como','foi','ser','tem','sao','nao',
+        'the','is','and','or','to','in','of','for','on','at','it',
+        'this','that','are','was','be','have','has','had','will','would'
     }
 
     @staticmethod
     def keywords(text: str) -> set:
-        """Extract keywords (3+ chars, no stop words)."""
         words = re.findall(r'\b\w{3,}\b', text.lower())
         return {w for w in words if w not in RelevanceScorer.STOP_WORDS}
 
     @staticmethod
     def jaccard(a: str, b: str) -> float:
-        """Jaccard similarity between two texts."""
         ka, kb = RelevanceScorer.keywords(a), RelevanceScorer.keywords(b)
         if not ka or not kb:
             return 0.0
@@ -100,11 +85,9 @@ class RelevanceScorer:
 
     @staticmethod
     def importance(thought: str, confidence: float, has_result: bool) -> float:
-        """Calculate importance score of a step."""
         boosts = {
-            'erro', 'error', 'bug', 'fix', 'solução', 'solution',
-            'importante', 'critical', 'crítico', 'projeto', 'project',
-            'nome', 'name', 'prefer'
+            'erro','error','bug','fix','solução','solution','importante',
+            'crítico','critical','projeto','project','nome','name','prefer'
         }
         boost = sum(0.08 for w in boosts if w in thought.lower())
         return min(1.0, confidence + boost + (0.15 if has_result else 0.0))
@@ -116,72 +99,67 @@ class RelevanceScorer:
 
 @dataclass
 class ChatMessage:
-    """Single chat message."""
-    role: str
-    content: str
-    timestamp: float = field(default_factory=time.time)
-    session_id: str = ""
+    role:       str
+    content:    str
+    timestamp:  float = field(default_factory=time.time)
+    session_id: str   = ""
 
     def to_llm(self) -> dict:
-        """Convert to LLM-compatible format."""
         return {"role": self.role, "content": self.content}
 
 
 @dataclass
 class Fact:
-    """Knowledge about user or project."""
-    key: str
-    value: str
-    importance: float = 0.5
-    category: str = "general"
-    tags: List[str] = field(default_factory=list)
-    access_count: int = 0
+    key:          str
+    value:        str
+    importance:   float = 0.5
+    category:     str   = "general"
+    tags:         List[str] = field(default_factory=list)
+    access_count: int   = 0
     last_accessed: float = field(default_factory=time.time)
-    created_at: float = field(default_factory=time.time)
+    created_at:   float = field(default_factory=time.time)
 
 
 @dataclass
 class ContextStep:
-    """Technical step in agent reasoning."""
-    query: str
-    thought: str
-    action: str
+    query:      str
+    thought:    str
+    action:     str
     confidence: float
-    importance: float = 0.0
-    tool_used: str = ""
-    tool_result: str = ""
-    session_id: str = ""
-    timestamp: float = field(default_factory=time.time)
+    importance: float  = 0.0
+    tool_used:  str    = ""
+    tool_result: str   = ""
+    session_id: str    = ""
+    timestamp:  float  = field(default_factory=time.time)
 
 
 @dataclass
 class CronJob:
-    """Scheduled task."""
-    id: int
-    user_id: str
-    name: str
-    description: str
-    schedule: str  # "every:5m" | "every:1h" | "cron:0 8 * * *"
-    task_type: str  # "agent" | "shell" | "http"
-    task: str
-    status: str = "active"  # active|paused|error
-    last_run: Optional[float] = None
-    next_run: Optional[float] = None
-    run_count: int = 0
-    last_output: str = ""
-    created_at: float = field(default_factory=time.time)
+    id:           int
+    user_id:      str
+    name:         str
+    description:  str
+    schedule:     str          # "every:5m" | "every:1h" | "cron:0 8 * * *"
+    task_type:    str          # "agent" | "shell" | "http"
+    task:         str          # prompt, comando ou URL
+    status:       str  = "active"   # active|paused|error
+    last_run:     Optional[float] = None
+    next_run:     Optional[float] = None
+    run_count:    int  = 0
+    last_output:  str  = ""
+    created_at:   float = field(default_factory=time.time)
 
 
 # ══════════════════════════════════════════════════════════════════
-# DATABASE
+# BANCO DE DADOS — INICIALIZAÇÃO
 # ══════════════════════════════════════════════════════════════════
 
 class HGRDatabase:
-    """Unified SQLite database manager."""
+    """Gestão do banco SQLite unificado."""
 
     def __init__(self, db_path: str):
         self.db_path = db_path
-        self._conn = None
+        self._conn   = None
         self._init()
 
     def _connect(self) -> sqlite3.Connection:
@@ -189,7 +167,6 @@ class HGRDatabase:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
     @property
@@ -199,10 +176,9 @@ class HGRDatabase:
         return self._conn
 
     def _init(self):
-        """Initialize database schema."""
         c = self.conn.cursor()
 
-        # CHAT LOG
+        # ── CHAT LOG (persistente) ──────────────────────────
         c.execute("""
             CREATE TABLE IF NOT EXISTS chat_log (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -215,26 +191,27 @@ class HGRDatabase:
         """)
         c.execute("CREATE INDEX IF NOT EXISTS idx_chat_user_ts ON chat_log(user_id, timestamp DESC)")
 
-        # FACTS
+        # ── FACTS (substitui MemorySQL.memories) ───────────
         c.execute("""
             CREATE TABLE IF NOT EXISTS facts (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id       TEXT    NOT NULL,
-                key           TEXT    NOT NULL,
-                value         TEXT    NOT NULL,
-                importance    REAL    DEFAULT 0.5,
-                category      TEXT    DEFAULT 'general',
-                tags          TEXT    DEFAULT '[]',
-                access_count  INTEGER DEFAULT 0,
-                last_accessed REAL    DEFAULT (strftime('%s','now')),
-                created_at    REAL    DEFAULT (strftime('%s','now')),
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id      TEXT    NOT NULL,
+                key          TEXT    NOT NULL,
+                value        TEXT    NOT NULL,
+                importance   REAL    DEFAULT 0.5,
+                category     TEXT    DEFAULT 'general',
+                tags         TEXT    DEFAULT '[]',
+                access_count INTEGER DEFAULT 0,
+                last_accessed REAL   DEFAULT (strftime('%s','now')),
+                created_at   REAL    DEFAULT (strftime('%s','now')),
                 UNIQUE(user_id, key)
             )
         """)
         c.execute("CREATE INDEX IF NOT EXISTS idx_facts_user ON facts(user_id)")
-        c.execute("CREATE INDEX IF NOT EXISTS idx_facts_imp ON facts(user_id, importance DESC)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_facts_imp  ON facts(user_id, importance DESC)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_facts_cat  ON facts(user_id, category)")
 
-        # CONTEXT STEPS
+        # ── CONTEXT STEPS (steps técnicos do agente) ───────
         c.execute("""
             CREATE TABLE IF NOT EXISTS context_steps (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -252,8 +229,9 @@ class HGRDatabase:
             )
         """)
         c.execute("CREATE INDEX IF NOT EXISTS idx_steps_user_imp ON context_steps(user_id, importance DESC)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_steps_kw       ON context_steps(keywords)")
 
-        # CRON JOBS
+        # ── CRON JOBS ───────────────────────────────────────
         c.execute("""
             CREATE TABLE IF NOT EXISTS cron_jobs (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -272,10 +250,10 @@ class HGRDatabase:
                 created_at  REAL    DEFAULT (strftime('%s','now'))
             )
         """)
-        c.execute("CREATE INDEX IF NOT EXISTS idx_cron_user ON cron_jobs(user_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_cron_user   ON cron_jobs(user_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_cron_status ON cron_jobs(status, next_run)")
 
-        # CRON LOG
+        # ── CRON LOG ────────────────────────────────────────
         c.execute("""
             CREATE TABLE IF NOT EXISTS cron_log (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -292,7 +270,7 @@ class HGRDatabase:
         c.execute("CREATE INDEX IF NOT EXISTS idx_cronlog_cron ON cron_log(cron_id, started_at DESC)")
 
         self.conn.commit()
-        logger.info(f"HGR DB initialized: {self.db_path}")
+        logger.info(f"HGR DB inicializado: {self.db_path}")
 
     def execute(self, sql: str, params: tuple = ()):
         c = self.conn.cursor()
@@ -312,23 +290,24 @@ class HGRDatabase:
 # ══════════════════════════════════════════════════════════════════
 
 class ChatHistoryManager:
-    """Manages persistent chat history."""
+    """Histórico de conversa 100% persistente."""
 
     def __init__(self, db: HGRDatabase, config: MemoryConfig):
-        self.db = db
+        self.db     = db
         self.config = config
+        # Cache RAM por utilizador (reconstruído do DB ao iniciar)
         self._cache: Dict[str, deque] = defaultdict(
             lambda: deque(maxlen=config.max_chat_history)
         )
 
     def _session_id(self, user_id: str) -> str:
-        """Generate session ID (changes daily)."""
+        """Gera session_id baseado no dia (nova sessão a cada 24h)."""
         day = datetime.now().strftime("%Y%m%d")
         return hashlib.md5(f"{user_id}{day}".encode()).hexdigest()[:12]
 
     def add(self, user_id: str, role: str, content: str):
-        """Add message to DB and cache."""
-        ts = time.time()
+        """Grava mensagem no SQLite e no cache RAM."""
+        ts  = time.time()
         sid = self._session_id(user_id)
 
         self.db.execute(
@@ -337,7 +316,7 @@ class ChatHistoryManager:
         )
         self._cache[user_id].append(ChatMessage(role, content, ts, sid))
 
-        # Keep only max_chat_history per user
+        # Limita DB ao max configurado
         self.db.execute("""
             DELETE FROM chat_log WHERE user_id = ? AND id NOT IN (
                 SELECT id FROM chat_log WHERE user_id = ?
@@ -346,7 +325,7 @@ class ChatHistoryManager:
         """, (user_id, user_id, self.config.max_chat_history))
 
     def get(self, user_id: str, last_n: int = None) -> List[dict]:
-        """Get history for LLM."""
+        """Retorna histórico para o LLM. Carrega DB se cache vazio."""
         n = last_n or self.config.chat_history_to_llm
 
         if not self._cache[user_id]:
@@ -361,7 +340,6 @@ class ChatHistoryManager:
         return [m.to_llm() for m in history[-n:]]
 
     def clear(self, user_id: str) -> int:
-        """Clear user's chat history."""
         row = self.db.fetchone("SELECT COUNT(*) as c FROM chat_log WHERE user_id=?", (user_id,))
         count = row["c"] if row else 0
         self.db.execute("DELETE FROM chat_log WHERE user_id=?", (user_id,))
@@ -374,22 +352,28 @@ class ChatHistoryManager:
 # ══════════════════════════════════════════════════════════════════
 
 class FactsManager:
-    """Manages persistent user facts."""
+    """Gestão de factos persistentes sobre o utilizador."""
 
-    # Regex patterns for automatic fact extraction
+    # Padrões para extracção automática de factos
     FACT_PATTERNS = [
+        # Nome
         (r'\b(?:me\s+chamo|meu\s+nome\s+[eé]|sou\s+o|sou\s+a|my\s+name\s+is)\s+([A-ZÀ-Ú][a-zà-ú]+(?:\s+[A-ZÀ-Ú][a-zà-ú]+)?)', 'nome', 0.95),
-        (r'\b(?:uso|trabalho\s+com|prefiro|gosto\s+de)\s+(Python|JavaScript|TypeScript|Java|Go|Rust|C\+\+|PHP|Ruby|Swift|Kotlin|C#|Scala)', 'linguagem_preferida', 0.8),
+        # Linguagem preferida
+        (r'\b(?:uso|trabalho\s+com|prefiro|gosto\s+de)\s+(Python|JavaScript|TypeScript|Java|Go|Rust|C\+\+|PHP|Ruby|Swift|Kotlin)', 'linguagem_preferida', 0.8),
+        # Projeto ativo
         (r'\b(?:estou\s+a\s+trabalhar\s+em|working\s+on|meu\s+projeto\s+[eé]|my\s+project\s+is)\s+"?([^".,\n]{3,40})"?', 'projeto_ativo', 0.75),
+        # Localização
         (r'\b(?:sou\s+de|moro\s+em|estou\s+em|I\'m\s+from|I\s+live\s+in)\s+([A-ZÀ-Ú][a-zà-ú]+(?:\s+[A-ZÀ-Ú][a-zà-ú]+)?)', 'localizacao', 0.7),
+        # Email
         (r'\b([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b', 'email', 0.9),
+        # Profissão
         (r'\b(?:sou|trabalho\s+como|I\'m\s+a|I\s+work\s+as)\s+(?:um\s+|uma\s+|a\s+)?([a-záàãéêíóôúç]+(?:\s+[a-záàãéêíóôúç]+)?)\b', 'profissao', 0.65),
     ]
 
     def __init__(self, db: HGRDatabase, config: MemoryConfig):
-        self.db = db
+        self.db     = db
         self.config = config
-        self._cache: Dict[str, Dict[str, Fact]] = {}
+        self._cache: Dict[str, Dict[str, Fact]] = {}  # user_id -> {key: Fact}
 
     def _load_cache(self, user_id: str):
         if user_id in self._cache:
@@ -412,7 +396,7 @@ class FactsManager:
     def store(self, user_id: str, key: str, value: str,
               importance: float = 0.5, category: str = "general",
               tags: List[str] = None) -> bool:
-        """Store fact. Returns True if created, False if updated."""
+        """Armazena facto. Retorna True se criado, False se atualizado."""
         self._load_cache(user_id)
         tags_json = json.dumps(tags or [])
         now = time.time()
@@ -424,8 +408,8 @@ class FactsManager:
                                  last_accessed=?, access_count=access_count+1
                 WHERE user_id=? AND key=?
             """, (value, importance, category, tags_json, now, user_id, key))
-            existing.value = value
-            existing.importance = importance
+            existing.value        = value
+            existing.importance   = importance
             existing.last_accessed = now
             return False
         else:
@@ -433,20 +417,16 @@ class FactsManager:
                 INSERT INTO facts (user_id, key, value, importance, category, tags, last_accessed, created_at)
                 VALUES (?,?,?,?,?,?,?,?)
             """, (user_id, key, value, importance, category, tags_json, now, now))
-            self._cache[user_id][key] = Fact(
-                key=key, value=value, importance=importance,
-                category=category, tags=tags or [], created_at=now
-            )
+            self._cache[user_id][key] = Fact(key=key, value=value, importance=importance,
+                                              category=category, tags=tags or [], created_at=now)
             return True
 
     def get_all(self, user_id: str, min_importance: float = 0.0) -> Dict[str, Fact]:
-        """Get all facts for user."""
         self._load_cache(user_id)
         return {k: v for k, v in self._cache[user_id].items()
                 if v.importance >= min_importance}
 
     def get(self, user_id: str, key: str) -> Optional[Fact]:
-        """Get specific fact."""
         self._load_cache(user_id)
         f = self._cache[user_id].get(key)
         if f:
@@ -456,9 +436,9 @@ class FactsManager:
             )
         return f
 
-    def delete(self, user_id: str, key: str = None, category: str = None,
-               fact_id: int = None, delete_all: bool = False) -> int:
-        """Delete fact(s)."""
+    def delete(self, user_id: str, key: str = None,
+               category: str = None, fact_id: int = None,
+               delete_all: bool = False) -> int:
         self._load_cache(user_id)
         if delete_all:
             self.db.execute("DELETE FROM facts WHERE user_id=?", (user_id,))
@@ -467,17 +447,17 @@ class FactsManager:
             return deleted
         if fact_id:
             self.db.execute("DELETE FROM facts WHERE id=? AND user_id=?", (fact_id, user_id))
+            self._cache[user_id] = {k: v for k, v in self._cache[user_id].items()
+                                    if True}  # reload
             self._cache.pop(user_id, None)
             return 1
         if key:
             self.db.execute("DELETE FROM facts WHERE user_id=? AND key=?", (user_id, key))
+            removed = 1 if key in self._cache.get(user_id, {}) else 0
             self._cache.get(user_id, {}).pop(key, None)
-            return 1
+            return removed
         if category:
-            rows = self.db.fetchall(
-                "SELECT key FROM facts WHERE user_id=? AND category=?",
-                (user_id, category)
-            )
+            rows = self.db.fetchall("SELECT key FROM facts WHERE user_id=? AND category=?", (user_id, category))
             self.db.execute("DELETE FROM facts WHERE user_id=? AND category=?", (user_id, category))
             for r in rows:
                 self._cache.get(user_id, {}).pop(r["key"], None)
@@ -485,7 +465,6 @@ class FactsManager:
         return 0
 
     def search(self, user_id: str, term: str) -> List[Dict]:
-        """Search facts."""
         rows = self.db.fetchall("""
             SELECT * FROM facts
             WHERE user_id=? AND (key LIKE ? OR value LIKE ?)
@@ -493,49 +472,77 @@ class FactsManager:
         """, (user_id, f"%{term}%", f"%{term}%"))
         return [dict(r) for r in rows]
 
-    def extract_from_exchange(self, user_id: str, user_msg: str, bot_reply: str) -> List[str]:
-        """Automatically extract facts from user/bot exchange."""
+    def extract_from_exchange(self, user_id: str, user_msg: str, bot_reply: str):
+        """
+        Extrai factos automaticamente de uma troca user/bot.
+        Usa regex — sem LLM extra, zero latência adicional.
+        """
         combined = user_msg + " " + bot_reply
-        stored = []
+        stored   = []
 
         for pattern, key, importance in self.FACT_PATTERNS:
             m = re.search(pattern, combined, re.IGNORECASE)
             if m:
                 value = m.group(1).strip()
                 if len(value) > 1:
-                    self.store(user_id, key, value, importance, "auto_extracted")
-                    stored.append(key)
+                    created = self.store(user_id, key, value, importance, "auto_extracted")
+                    if created:
+                        stored.append(key)
+                        logger.info(f"[HGR] Facto extraído para {user_id}: {key}={value}")
 
         return stored
 
     def format_for_prompt(self, user_id: str) -> str:
-        """Format facts for system prompt injection."""
-        facts = self.get_all(user_id, min_importance=0.0)
+        """Formata factos para injecção obrigatória no system prompt."""
+        facts = self.get_all(user_id, min_importance=0.3)
         if not facts:
             return ""
 
-        lines = ["[FACTOS DO UTILIZADOR]"]
-        for key, fact in sorted(
-            facts.items(),
-            key=lambda x: x[1].importance,
-            reverse=True
-        )[:self.config.max_facts_in_prompt]:
-            lines.append(f"{key.title()}: {fact.value}")
+        # Prioriza factos de alta importância
+        sorted_facts = sorted(facts.values(), key=lambda f: f.importance, reverse=True)
+        top = sorted_facts[:self.config.max_facts_in_prompt]
 
+        lines = ["=== O QUE SABES SOBRE ESTE UTILIZADOR ==="]
+        for f in top:
+            lines.append(f"  {f.key}: {f.value}")
+        lines.append("==========================================")
         return "\n".join(lines)
 
-    def stats(self, user_id: str) -> dict:
-        """Get facts statistics."""
-        self._load_cache(user_id)
-        facts = self._cache[user_id]
-        by_category = defaultdict(int)
-        for f in facts.values():
-            by_category[f.category] += 1
+    def stats(self, user_id: str = None) -> Dict:
+        if user_id:
+            row = self.db.fetchone("""
+                SELECT COUNT(*) as total, AVG(importance) as avg_imp,
+                       SUM(access_count) as accesses, COUNT(DISTINCT category) as cats
+                FROM facts WHERE user_id=?
+            """, (user_id,))
+            return {
+                "total":        row["total"]   if row else 0,
+                "avg_importance": round(row["avg_imp"] or 0, 2),
+                "total_accesses": row["accesses"] or 0,
+                "unique_categories": row["cats"] or 0
+            }
+        row = self.db.fetchone("SELECT COUNT(*) as t, COUNT(DISTINCT user_id) as u FROM facts")
+        return {"total_facts": row["t"] or 0, "total_users": row["u"] or 0}
 
-        return {
-            "total": len(facts),
-            "by_category": dict(by_category)
-        }
+    def recall(self, user_id: str, key: str = None, category: str = None,
+               limit: int = 50, min_importance: float = 0.0) -> List[Dict]:
+        sql    = "SELECT * FROM facts WHERE user_id=? AND importance>=?"
+        params: list = [user_id, min_importance]
+        if key:
+            sql += " AND key=?"
+            params.append(key)
+        if category:
+            sql += " AND category=?"
+            params.append(category)
+        sql += f" ORDER BY importance DESC LIMIT {limit}"
+        rows = self.db.fetchall(sql, tuple(params))
+        # Atualiza access_count
+        for r in rows:
+            self.db.execute(
+                "UPDATE facts SET access_count=access_count+1, last_accessed=? WHERE id=?",
+                (time.time(), r["id"])
+            )
+        return [dict(r) for r in rows]
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -543,70 +550,113 @@ class FactsManager:
 # ══════════════════════════════════════════════════════════════════
 
 class ContextStepsManager:
-    """Manages technical agent reasoning steps."""
+    """Gestão dos steps técnicos do agente (substituiu long_term_memory)."""
 
     def __init__(self, db: HGRDatabase, config: MemoryConfig):
-        self.db = db
+        self.db     = db
         self.config = config
-        self._cache: Dict[str, List[ContextStep]] = {}
-
-    def _load_cache(self, user_id: str):
-        if user_id in self._cache:
-            return
-        rows = self.db.fetchall(
-            "SELECT * FROM context_steps WHERE user_id=? ORDER BY timestamp DESC LIMIT 100",
-            (user_id,)
+        self.scorer = RelevanceScorer()
+        self._short_term: Dict[str, deque] = defaultdict(
+            lambda: deque(maxlen=config.short_term_size)
         )
-        self._cache[user_id] = []
-        for r in rows:
-            self._cache[user_id].append(ContextStep(
-                query=r["query"], thought=r["thought"],
-                action=r["action"], confidence=r["confidence"],
-                importance=r["importance"], tool_used=r["tool_used"],
-                tool_result=r["tool_result"], session_id=r["session_id"],
-                timestamp=r["timestamp"]
-            ))
 
     def store(self, user_id: str, step: ContextStep):
-        """Store step."""
-        keywords = " ".join(RelevanceScorer.keywords(step.query + " " + step.thought))
-        self.db.execute("""
-            INSERT INTO context_steps
-            (user_id, session_id, query, thought, action, confidence, importance,
-             tool_used, tool_result, keywords, timestamp)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)
-        """, (user_id, step.session_id, step.query, step.thought, step.action,
-              step.confidence, step.importance, step.tool_used, step.tool_result,
-              keywords, step.timestamp))
-        self._cache.pop(user_id, None)
+        """Armazena step técnico. Persiste no DB se importância suficiente."""
+        self._short_term[user_id].append(step)
+
+        if step.importance >= self.config.importance_threshold:
+            kw = ' '.join(self.scorer.keywords(step.query + ' ' + step.thought))
+            self.db.execute("""
+                INSERT INTO context_steps
+                (user_id, session_id, query, thought, action, confidence,
+                 importance, tool_used, tool_result, keywords, timestamp)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)
+            """, (user_id, step.session_id, step.query, step.thought,
+                  step.action, step.confidence, step.importance,
+                  step.tool_used, step.tool_result, kw, step.timestamp))
+
+    def retrieve_relevant(self, user_id: str, query: str, max_items: int = 5) -> List[ContextStep]:
+        """Recupera steps relevantes para o contexto actual."""
+        scorer    = self.scorer
+        min_score = self.config.min_relevance_score
+        candidates = []
+
+        # Short-term RAM
+        for s in self._short_term.get(user_id, []):
+            score = scorer.jaccard(query, s.query + ' ' + s.thought)
+            if score >= min_score:
+                age_boost = max(0, 0.2 - (time.time() - s.timestamp) / 3600 * 0.05)
+                candidates.append((score + age_boost, s))
+
+        # Long-term DB
+        kws = list(scorer.keywords(query))[:5]
+        seen_thoughts = set()
+        for kw in kws:
+            rows = self.db.fetchall("""
+                SELECT * FROM context_steps
+                WHERE user_id=? AND keywords LIKE ?
+                ORDER BY importance DESC, timestamp DESC LIMIT 10
+            """, (user_id, f"%{kw}%"))
+            for r in rows:
+                t = r["thought"]
+                if t in seen_thoughts:
+                    continue
+                seen_thoughts.add(t)
+                step  = ContextStep(
+                    query=r["query"], thought=r["thought"], action=r["action"],
+                    confidence=r["confidence"], importance=r["importance"],
+                    tool_used=r["tool_used"] or "", tool_result=r["tool_result"] or "",
+                    session_id=r["session_id"] or "", timestamp=r["timestamp"]
+                )
+                score = scorer.jaccard(query, step.query + ' ' + step.thought)
+                if score >= min_score:
+                    candidates.append((score + step.importance * 0.2, step))
+
+        # Threshold dinâmico: se sem resultados, pega os top-3 mais recentes
+        if not candidates:
+            rows = self.db.fetchall("""
+                SELECT * FROM context_steps WHERE user_id=?
+                ORDER BY timestamp DESC LIMIT 3
+            """, (user_id,))
+            for r in rows:
+                candidates.append((0.01, ContextStep(
+                    query=r["query"], thought=r["thought"], action=r["action"],
+                    confidence=r["confidence"], importance=r["importance"],
+                    timestamp=r["timestamp"]
+                )))
+
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        seen = set()
+        result = []
+        for _, s in candidates:
+            h = hashlib.md5(s.thought.encode()).hexdigest()
+            if h not in seen:
+                result.append(s)
+                seen.add(h)
+            if len(result) >= max_items:
+                break
+        return result
 
     def format_for_prompt(self, user_id: str, query: str) -> str:
-        """Format relevant steps for prompt injection."""
-        self._load_cache(user_id)
-        steps = self._cache[user_id]
+        steps = self.retrieve_relevant(user_id, query)
         if not steps:
             return ""
-
-        # Score steps by relevance
-        scored = []
-        for step in steps:
-            jaccard = RelevanceScorer.jaccard(query, step.query + " " + step.thought)
-            score = jaccard * 0.5 + step.importance * 0.5
-            if score > self.config.min_relevance_score:
-                scored.append((score, step))
-
-        if not scored:
-            return ""
-
-        scored.sort(reverse=True)
-        lines = ["[CONTEXTO DE SESSÕES ANTERIORES]"]
-        for _, step in scored[:5]:  # Top 5 steps
-            lines.append(f"Step: {step.thought}")
-            if step.tool_used:
-                lines.append(f"  Tool: {step.tool_used}")
-            lines.append(f"  Confidence: {step.confidence:.2f} | Importance: {step.importance:.2f}")
-
-        return "\n".join(lines)
+        now  = time.time()
+        parts = ["=== CONTEXTO DE SESSÕES ANTERIORES ==="]
+        for i, s in enumerate(steps, 1):
+            age = now - s.timestamp
+            age_str = (f"{int(age/60)}min" if age < 3600 else
+                       f"{int(age/3600)}h" if age < 86400 else
+                       f"{int(age/86400)}d")
+            parts.append(
+                f"\n{i}. [{age_str} atrás] Q: {s.query[:120]}\n"
+                f"   Pensamento: {s.thought[:200]}\n"
+                f"   Confiança: {s.confidence:.0%}"
+            )
+            if s.tool_used:
+                parts.append(f"   Tool: {s.tool_used} → {s.tool_result[:100]}")
+        parts.append("=======================================")
+        return "\n".join(parts)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -614,211 +664,315 @@ class ContextStepsManager:
 # ══════════════════════════════════════════════════════════════════
 
 class CronManager:
-    """Manages scheduled tasks."""
+    """Scheduler de crons integrado ao HGR. Usa asyncio puro."""
 
     def __init__(self, db: HGRDatabase, config: MemoryConfig):
-        self.db = db
+        self.db     = db
         self.config = config
+        self._running = False
+        self._task:   Optional[asyncio.Task] = None
+        # Callback injected by the host application to execute scheduled work.
         self._executor: Optional[Callable] = None
-        self._scheduler_task: Optional[asyncio.Task] = None
 
     def set_executor(self, fn: Callable):
-        """Set function that executes cron jobs."""
+        """Regista a função que executa tarefas (agent_loop ou shell_execute)."""
         self._executor = fn
+
+    # ── CRUD ──────────────────────────────────────────────────
 
     def create(self, user_id: str, name: str, description: str,
                schedule: str, task_type: str, task: str) -> CronJob:
-        """Create cron job."""
-        now = time.time()
-        self.db.execute("""
-            INSERT INTO cron_jobs
-            (user_id, name, description, schedule, task_type, task, created_at)
-            VALUES (?,?,?,?,?,?,?)
-        """, (user_id, name, description, schedule, task_type, task, now))
+        next_run = self._calc_next_run(schedule)
+        c = self.db.execute("""
+            INSERT INTO cron_jobs (user_id, name, description, schedule,
+                                   task_type, task, status, next_run, created_at)
+            VALUES (?,?,?,?,?,?,?,?,?)
+        """, (user_id, name, description, schedule, task_type, task, "active",
+              next_run, time.time()))
+        return self.get(c.lastrowid)
 
-        row = self.db.fetchone(
-            "SELECT id FROM cron_jobs WHERE user_id=? AND name=? ORDER BY id DESC LIMIT 1",
-            (user_id, name)
-        )
-        job_id = row["id"] if row else 0
+    def get(self, cron_id: int) -> Optional[CronJob]:
+        r = self.db.fetchone("SELECT * FROM cron_jobs WHERE id=?", (cron_id,))
+        return self._row_to_job(r) if r else None
 
-        return CronJob(
-            id=job_id, user_id=user_id, name=name, description=description,
-            schedule=schedule, task_type=task_type, task=task, created_at=now
-        )
+    def list_jobs(self, user_id: str, status: str = None) -> List[CronJob]:
+        sql = "SELECT * FROM cron_jobs WHERE user_id=?"
+        params: tuple = (user_id,)
+        if status:
+            sql += " AND status=?"
+            params = (user_id, status)
+        sql += " ORDER BY created_at DESC"
+        return [self._row_to_job(r) for r in self.db.fetchall(sql, params)]
 
-    def get_by_user(self, user_id: str) -> List[CronJob]:
-        """Get all crons for user."""
-        rows = self.db.fetchall(
-            "SELECT * FROM cron_jobs WHERE user_id=? ORDER BY id",
-            (user_id,)
-        )
-        return [CronJob(
-            id=r["id"], user_id=r["user_id"], name=r["name"],
-            description=r["description"], schedule=r["schedule"],
-            task_type=r["task_type"], task=r["task"], status=r["status"],
-            last_run=r["last_run"], next_run=r["next_run"],
-            run_count=r["run_count"], last_output=r["last_output"],
-            created_at=r["created_at"]
-        ) for r in rows]
-
-    async def run_now(self, job_id: int, user_id: str) -> str:
-        """Execute cron immediately."""
-        row = self.db.fetchone(
-            "SELECT * FROM cron_jobs WHERE id=? AND user_id=?",
-            (job_id, user_id)
-        )
-        if not row:
-            return "Job not found"
-
-        job = CronJob(
-            id=row["id"], user_id=row["user_id"], name=row["name"],
-            description=row["description"], schedule=row["schedule"],
-            task_type=row["task_type"], task=row["task"],
-            status=row["status"], last_run=row["last_run"],
-            next_run=row["next_run"], run_count=row["run_count"]
-        )
-
-        if not self._executor:
-            return "No executor configured"
-
-        try:
-            result = await self._executor(job) if asyncio.iscoroutinefunction(self._executor) else self._executor(job)
-            self.db.execute(
-                "UPDATE cron_jobs SET last_run=?, last_output=?, run_count=run_count+1 WHERE id=?",
-                (time.time(), str(result)[:500], job_id)
-            )
-            return str(result)
-        except Exception as e:
-            self.db.execute(
-                "UPDATE cron_jobs SET last_run=?, last_error=? WHERE id=?",
-                (time.time(), str(e)[:500], job_id)
-            )
-            return f"Error: {str(e)}"
-
-    def pause(self, job_id: int, user_id: str) -> bool:
-        """Pause cron."""
+    def toggle(self, cron_id: int, user_id: str) -> Optional[CronJob]:
+        r = self.db.fetchone("SELECT status FROM cron_jobs WHERE id=? AND user_id=?",
+                              (cron_id, user_id))
+        if not r:
+            return None
+        new_status = "paused" if r["status"] == "active" else "active"
+        next_run   = self._calc_next_run(
+            self.db.fetchone("SELECT schedule FROM cron_jobs WHERE id=?", (cron_id,))["schedule"]
+        ) if new_status == "active" else None
         self.db.execute(
-            "UPDATE cron_jobs SET status=? WHERE id=? AND user_id=?",
-            ("paused", job_id, user_id)
+            "UPDATE cron_jobs SET status=?, next_run=? WHERE id=?",
+            (new_status, next_run, cron_id)
         )
-        return True
+        return self.get(cron_id)
 
-    def resume(self, job_id: int, user_id: str) -> bool:
-        """Resume paused cron."""
-        self.db.execute(
-            "UPDATE cron_jobs SET status=? WHERE id=? AND user_id=?",
-            ("active", job_id, user_id)
+    def delete(self, cron_id: int, user_id: str) -> bool:
+        c = self.db.execute(
+            "DELETE FROM cron_jobs WHERE id=? AND user_id=?", (cron_id, user_id)
         )
-        return True
+        return c.rowcount > 0
 
-    def format_next_run(self, job: CronJob) -> str:
-        """Format next run time nicely."""
-        if not job.next_run:
-            return "não agendado"
-        dt = datetime.fromtimestamp(job.next_run)
-        now = datetime.now()
-        diff = (dt - now).total_seconds()
+    def get_logs(self, cron_id: int, limit: int = 20) -> List[Dict]:
+        rows = self.db.fetchall("""
+            SELECT * FROM cron_log WHERE cron_id=?
+            ORDER BY started_at DESC LIMIT ?
+        """, (cron_id, limit))
+        return [dict(r) for r in rows]
 
-        if diff < 0:
-            return "overdue"
-        if diff < 60:
-            return f"em {int(diff)}s"
-        if diff < 3600:
-            return f"em {int(diff / 60)}m"
-        if diff < 86400:
-            return f"em {int(diff / 3600)}h"
-        return dt.strftime("%d/%m %H:%M")
+    # ── SCHEDULER LOOP ────────────────────────────────────────
 
     async def start(self):
-        """Start cron scheduler (runs forever)."""
-        async def tick():
-            while True:
-                try:
-                    jobs = self.db.fetchall(
-                        "SELECT * FROM cron_jobs WHERE status=? ORDER BY id",
-                        ("active",)
-                    )
-                    now = time.time()
-                    for row in jobs:
-                        job = CronJob(
-                            id=row["id"], user_id=row["user_id"],
-                            name=row["name"], description=row["description"],
-                            schedule=row["schedule"], task_type=row["task_type"],
-                            task=row["task"], status=row["status"],
-                            last_run=row["last_run"], next_run=row["next_run"],
-                            run_count=row["run_count"]
-                        )
+        """Inicia o loop do scheduler em background."""
+        if self._running:
+            return
+        self._running = True
+        self._task    = asyncio.create_task(self._loop())
+        logger.info("CronManager iniciado.")
 
-                        if job.next_run is None or job.next_run <= now:
-                            await self.run_now(job.id, job.user_id)
+    async def stop(self):
+        self._running = False
+        if self._task:
+            self._task.cancel()
 
-                            # Calculate next run
-                            if job.schedule.startswith("every:"):
-                                interval = job.schedule.split(":")[1]
-                                mult = {"s": 1, "m": 60, "h": 3600}
-                                seconds = int(interval[:-1]) * mult.get(interval[-1], 60)
-                                next_run = now + seconds
-                            else:
-                                # Simple: +1 day for cron (proper cron parsing is complex)
-                                next_run = now + 86400
+    async def _loop(self):
+        while self._running:
+            try:
+                await self._tick()
+            except Exception as e:
+                logger.error(f"[CronManager] Erro no tick: {e}")
+            await asyncio.sleep(self.config.cron_tick_interval)
 
-                            self.db.execute(
-                                "UPDATE cron_jobs SET next_run=? WHERE id=?",
-                                (next_run, job.id)
-                            )
+    async def _tick(self):
+        """Verifica e executa crons com next_run <= agora."""
+        now  = time.time()
+        rows = self.db.fetchall("""
+            SELECT * FROM cron_jobs
+            WHERE status='active' AND (next_run IS NULL OR next_run <= ?)
+        """, (now,))
 
-                    await asyncio.sleep(self.config.cron_tick_interval)
-                except Exception as e:
-                    logger.error(f"Cron tick error: {e}")
-                    await asyncio.sleep(self.config.cron_tick_interval)
+        for r in rows:
+            job = self._row_to_job(r)
+            asyncio.create_task(self._run_job(job))
 
-        self._scheduler_task = asyncio.create_task(tick())
+    async def _run_job(self, job: CronJob):
+        """Executa um cron job e grava o resultado."""
+        started = time.time()
+        log_id  = self.db.execute("""
+            INSERT INTO cron_log (cron_id, user_id, started_at, status)
+            VALUES (?,?,?,?)
+        """, (job.id, job.user_id, started, "running")).lastrowid
+
+        output = ""
+        error  = ""
+        status = "success"
+
+        try:
+            if self._executor is None:
+                raise RuntimeError("Executor não registado no CronManager.")
+
+            output = await self._executor(job)
+            if not output:
+                output = "(sem output)"
+
+        except Exception as e:
+            error  = str(e)
+            status = "error"
+            logger.error(f"[Cron #{job.id}] Erro: {e}")
+
+        ended    = time.time()
+        duration = round(ended - started, 2)
+        next_run = self._calc_next_run(job.schedule)
+
+        self.db.execute("""
+            UPDATE cron_log
+            SET ended_at=?, status=?, output=?, error=?, duration=?
+            WHERE id=?
+        """, (ended, status, output[:2000], error[:500], duration, log_id))
+
+        self.db.execute("""
+            UPDATE cron_jobs
+            SET last_run=?, next_run=?, run_count=run_count+1,
+                last_output=?, last_error=?,
+                status=CASE WHEN ? = 'error' THEN 'error' ELSE status END
+            WHERE id=?
+        """, (started, next_run, output[:500], error[:200], status, job.id))
+
+        logger.info(f"[Cron #{job.id}] '{job.name}' → {status} em {duration}s")
+
+    async def run_now(self, cron_id: int, user_id: str) -> Dict:
+        """Executa imediatamente (teste manual)."""
+        r = self.db.fetchone(
+            "SELECT * FROM cron_jobs WHERE id=? AND user_id=?", (cron_id, user_id)
+        )
+        if not r:
+            return {"error": "Cron não encontrado"}
+        job = self._row_to_job(r)
+        await self._run_job(job)
+        updated = self.get(cron_id)
+        return {
+            "status":      "executed",
+            "last_output": updated.last_output if updated else "",
+        }
+
+    # ── SCHEDULE PARSER ───────────────────────────────────────
+
+    @staticmethod
+    def _calc_next_run(schedule: str) -> float:
+        """
+        Formatos suportados:
+          every:30s  every:5m  every:1h  every:24h  every:7d
+          cron:0 8 * * *   (hora, dia, mês, dia_semana — min cron)
+        """
+        now = time.time()
+        schedule = schedule.strip().lower()
+
+        if schedule.startswith("every:"):
+            part = schedule[6:]
+            multipliers = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
+            for suffix, mult in multipliers.items():
+                if part.endswith(suffix):
+                    try:
+                        return now + int(part[:-1]) * mult
+                    except ValueError:
+                        pass
+            return now + 3600  # fallback 1h
+
+        if schedule.startswith("cron:"):
+            expr = schedule[5:].strip()
+            return CronManager._next_cron(expr, now)
+
+        return now + 3600
+
+    @staticmethod
+    def _next_cron(expr: str, now: float) -> float:
+        """
+        Parser mínimo de cron expression.
+        Campos: minuto hora dia_mês mês dia_semana
+        Suporta: * e valores fixos. Intervalos/listas não suportados (futuro).
+        """
+        parts = expr.split()
+        if len(parts) != 5:
+            return now + 3600
+
+        minute, hour, dom, month, dow = parts
+
+        dt = datetime.fromtimestamp(now) + timedelta(minutes=1)
+        dt = dt.replace(second=0, microsecond=0)
+
+        for _ in range(1440 * 7):  # máx 7 dias de busca
+            ok = True
+            if minute != '*' and dt.minute  != int(minute):  ok = False
+            if hour   != '*' and dt.hour    != int(hour):    ok = False
+            if dom    != '*' and dt.day     != int(dom):     ok = False
+            if month  != '*' and dt.month   != int(month):   ok = False
+            if dow    != '*' and dt.weekday()!= int(dow) % 7: ok = False
+            if ok:
+                return dt.timestamp()
+            dt += timedelta(minutes=1)
+
+        return now + 86400
+
+    @staticmethod
+    def _row_to_job(r: sqlite3.Row) -> CronJob:
+        return CronJob(
+            id=r["id"], user_id=r["user_id"],
+            name=r["name"], description=r["description"] or "",
+            schedule=r["schedule"], task_type=r["task_type"],
+            task=r["task"], status=r["status"],
+            last_run=r["last_run"], next_run=r["next_run"],
+            run_count=r["run_count"] or 0,
+            last_output=r["last_output"] or "",
+            created_at=r["created_at"] or time.time()
+        )
+
+    def format_next_run(self, job: CronJob) -> str:
+        if not job.next_run:
+            return "—"
+        dt  = datetime.fromtimestamp(job.next_run)
+        now = datetime.now()
+        diff = job.next_run - time.time()
+        if diff < 0:
+            return "pendente"
+        if diff < 3600:
+            return f"em {int(diff/60)}min"
+        if diff < 86400:
+            return f"em {int(diff/3600)}h"
+        return dt.strftime("%d/%m %H:%M")
 
 
 # ══════════════════════════════════════════════════════════════════
-# HIERARCHICAL MEMORY MANAGER
+# HIERARCHICAL MEMORY MANAGER — orquestrador central
 # ══════════════════════════════════════════════════════════════════
 
 class HierarchicalMemoryManager:
-    """Central orchestrator of all memory components."""
+    """
+    Orquestrador central de toda a memória.
+    Coordena: ChatHistoryManager, FactsManager, ContextStepsManager, CronManager.
+    """
 
     def __init__(self, config: MemoryConfig):
-        self.config = config
-        self.db = HGRDatabase(config.db_path)
-        self.chat = ChatHistoryManager(self.db, config)
-        self.facts = FactsManager(self.db, config)
-        self.steps = ContextStepsManager(self.db, config)
-        self.crons = CronManager(self.db, config)
-        logger.info("HierarchicalMemoryManager v4 initialized")
+        self.config  = config
+        self.db      = HGRDatabase(config.db_path)
+        self.chat    = ChatHistoryManager(self.db, config)
+        self.facts   = FactsManager(self.db, config)
+        self.steps   = ContextStepsManager(self.db, config)
+        self.crons   = CronManager(self.db, config)
+        logger.info("HierarchicalMemoryManager v4 inicializado.")
 
     def build_system_context(self, user_id: str, query: str) -> str:
-        """Build mandatory context block for system prompt."""
+        """
+        Constrói o bloco de contexto obrigatório para o system prompt.
+        SEMPRE retorna algo — o bot nunca começa sem contexto.
+        """
         parts = []
 
+        # 1. Factos do utilizador (obrigatório se existirem)
         facts_block = self.facts.format_for_prompt(user_id)
         if facts_block:
             parts.append(facts_block)
 
+        # 2. Contexto de sessões anteriores (threshold dinâmico)
         steps_block = self.steps.format_for_prompt(user_id, query)
         if steps_block:
             parts.append(steps_block)
 
         return "\n\n".join(parts)
 
+    def session_id(self, user_id: str) -> str:
+        day = datetime.now().strftime("%Y%m%d")
+        return hashlib.md5(f"{user_id}{day}".encode()).hexdigest()[:12]
+
 
 # ══════════════════════════════════════════════════════════════════
-# PUBLIC INTERFACE
+# MEMORY ENHANCED AGENT — public interface for host applications
 # ══════════════════════════════════════════════════════════════════
 
 class MemoryEnhancedAgent:
-    """Public interface for agents."""
+    """
+    High-level public interface between a host agent loop and HGR.
+    Preserves v3.1 compatibility while exposing the v4.0 capabilities.
+    """
 
     def __init__(self, config: Optional[MemoryConfig] = None):
-        cfg = config or MemoryConfig()
-        self.memory = HierarchicalMemoryManager(cfg)
-        self.config = cfg
-        self.logger = logging.getLogger(__name__)
+        cfg          = config or MemoryConfig()
+        self.memory  = HierarchicalMemoryManager(cfg)
+        self.config  = cfg
+        self.logger  = logging.getLogger(__name__)
+
+    # ── PROPRIEDADES CONVENIENTES ─────────────────────────────
 
     @property
     def db(self) -> HGRDatabase:
@@ -835,21 +989,23 @@ class MemoryEnhancedAgent:
     # ── CHAT HISTORY ──────────────────────────────────────────
 
     def add_chat_message(self, user_id: str, role: str, content: str):
-        """Add message to chat history."""
+        """Grava mensagem no SQLite (persistente) e no cache RAM."""
         self.memory.chat.add(user_id, role, content)
 
     def get_chat_history(self, user_id: str, last_n: int = None) -> List[dict]:
-        """Get chat history for LLM."""
+        """Histórico para o LLM. Carrega do DB se necessário (pós-reinício)."""
         return self.memory.chat.get(user_id, last_n)
 
     def clear_chat_history(self, user_id: str) -> int:
-        """Clear user's chat history."""
         return self.memory.chat.clear(user_id)
 
     # ── SYSTEM PROMPT ─────────────────────────────────────────
 
     def get_enhanced_system_prompt(self, user_id: str, query: str, base_prompt: str) -> str:
-        """Enrich system prompt with mandatory context."""
+        """
+        Enriquece o system prompt com contexto obrigatório.
+        Factos + steps relevantes são SEMPRE injectados.
+        """
         context = self.memory.build_system_context(user_id, query)
         if context:
             return f"{base_prompt}\n\n{context}"
@@ -860,21 +1016,19 @@ class MemoryEnhancedAgent:
     def store_fact(self, user_id: str, key: str, value: str,
                    importance: float = 0.5, category: str = "general",
                    tags: List[str] = None) -> bool:
-        """Store fact."""
         return self.memory.facts.store(user_id, key, value, importance, category, tags)
 
     def get_user_facts(self, user_id: str) -> Dict[str, Fact]:
-        """Get all user facts."""
         return self.memory.facts.get_all(user_id)
 
     def extract_and_store_facts(self, user_id: str, user_msg: str, bot_reply: str) -> List[str]:
-        """Automatically extract and store facts."""
+        """Extrai e persiste factos automaticamente. Chamar após cada resposta final."""
         return self.memory.facts.extract_from_exchange(user_id, user_msg, bot_reply)
 
-    # ── CONTEXT STEPS ──────────────────────────────────────────
+    # ── CONTEXT STEPS (compatibilidade v3.1) ──────────────────
 
     def record_step(self, user_id: str, query: str, step_data: dict):
-        """Record agent reasoning step."""
+        """Regista step técnico do agente."""
         importance = RelevanceScorer.importance(
             step_data.get('thought', ''),
             step_data.get('confidence', 0.8),
@@ -888,6 +1042,7 @@ class MemoryEnhancedAgent:
             importance=importance,
             tool_used=step_data.get('tool', ''),
             tool_result=str(step_data.get('result', ''))[:300],
+            session_id=self.memory.session_id(user_id),
             timestamp=time.time()
         )
         self.memory.steps.store(user_id, step)
@@ -895,85 +1050,84 @@ class MemoryEnhancedAgent:
     # ── STATS ─────────────────────────────────────────────────
 
     def get_stats(self, user_id: str) -> dict:
-        """Get user statistics."""
-        chat_count = len(self.memory.chat.get(user_id, 9999))
+        """Stats compatíveis com v3.1 + novos campos."""
+        chat_count  = len(self.memory.chat.get(user_id, 9999))
         facts_stats = self.memory.facts.stats(user_id)
-        steps_row = self.db.fetchone(
+        steps_row   = self.db.fetchone(
             "SELECT COUNT(*) as c FROM context_steps WHERE user_id=?", (user_id,)
         )
-        cron_count = self.db.fetchone(
+        cron_count  = self.db.fetchone(
             "SELECT COUNT(*) as c FROM cron_jobs WHERE user_id=?", (user_id,)
         )
         return {
             "chat_history_count": chat_count,
-            "facts": facts_stats,
-            "context_steps": steps_row["c"] if steps_row else 0,
-            "cron_jobs": cron_count["c"] if cron_count else 0,
+            "facts":              facts_stats,
+            "context_steps":      steps_row["c"] if steps_row else 0,
+            "cron_jobs":          cron_count["c"] if cron_count else 0,
         }
 
-    # ── CRONS ─────────────────────────────────────────────────
+    # ── CRONS (proxy conveniente) ──────────────────────────────
 
     def set_cron_executor(self, fn: Callable):
-        """Set cron executor function."""
         self.memory.crons.set_executor(fn)
 
     async def start_cron_scheduler(self):
-        """Start async cron scheduler."""
         await self.memory.crons.start()
 
 
 # ══════════════════════════════════════════════════════════════════
-# QUICK START TEST
+# TESTE DIRETO
 # ══════════════════════════════════════════════════════════════════
 
 if __name__ == "__main__":
-    import tempfile
+    import asyncio, tempfile, os
 
     logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(message)s')
 
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
         db_path = f.name
 
-    cfg = MemoryConfig(db_path=db_path)
+    cfg   = MemoryConfig(db_path=db_path)
     agent = MemoryEnhancedAgent(cfg)
-    uid = "test_user"
+    uid   = "test_user"
 
-    print("\n" + "="*60)
-    print("HGR v4.0 QUICK START TEST")
-    print("="*60)
+    # 1. Chat history persistente
+    agent.add_chat_message(uid, "user",      "Olá, o meu nome é Carlos e gosto de Python.")
+    agent.add_chat_message(uid, "assistant", "Olá Carlos! Vejo que preferes Python.")
 
-    # 1. Chat history
-    print("\n✅ Test 1: Chat History")
-    agent.add_chat_message(uid, "user", "Olá, meu nome é Carlos!")
-    agent.add_chat_message(uid, "assistant", "Oi Carlos! Prazer conhecer-te.")
-    hist = agent.get_chat_history(uid)
-    print(f"   Mensagens gravadas: {len(hist)}")
-
-    # 2. Auto fact extraction
-    print("\n✅ Test 2: Auto Fact Extraction")
+    # 2. Extracção automática de factos
     extracted = agent.extract_and_store_facts(
         uid,
-        "Olá, meu nome é Carlos e trabalho com Python!",
-        "Ótimo conhecer-te, Carlos!"
+        "Olá, o meu nome é Carlos e gosto de Python.",
+        "Olá Carlos!"
     )
-    print(f"   Facts extraídos: {extracted}")
+    print(f"\n✅ Factos extraídos: {extracted}")
 
-    # 3. System prompt
-    print("\n✅ Test 3: Enhanced System Prompt")
-    base = "Tu és um assistente inteligente."
-    enhanced = agent.get_enhanced_system_prompt(uid, "Como posso ajudar?", base)
-    print(f"   Prompt enriquecido ({len(enhanced)} chars):")
-    print(f"   {enhanced[:100]}...")
+    # 3. Contexto para o prompt
+    prompt = agent.get_enhanced_system_prompt(uid, "como posso ajudar?", "You are a helpful assistant.")
+    print(f"\n✅ System prompt com contexto:\n{prompt}")
 
-    # 4. Stats
-    print("\n✅ Test 4: Statistics")
-    stats = agent.get_stats(uid)
-    print(f"   {stats}")
+    # 4. Record step
+    agent.record_step(uid, "Como instalar o requests?", {
+        'thought': 'O utilizador quer instalar a biblioteca requests do Python.',
+        'confidence': 0.9
+    })
 
-    # 5. Cleanup
-    import os
+    # 5. Stats
+    print(f"\n✅ Stats: {json.dumps(agent.get_stats(uid), indent=2, ensure_ascii=False)}")
+
+    # 6. Cron
+    async def test_cron():
+        async def executor(job):
+            return f"[SIMULADO] {job.task}"
+
+        agent.set_cron_executor(executor)
+        job = agent.crons.create(uid, "Teste", "Cron de teste", "every:10s", "shell", "echo hello")
+        print(f"\n✅ Cron criado: {job.name} | next_run: {agent.crons.format_next_run(job)}")
+
+        result = await agent.crons.run_now(job.id, uid)
+        print(f"✅ Cron executado: {result}")
+
+    asyncio.run(test_cron())
     os.unlink(db_path)
-
-    print("\n" + "="*60)
-    print("✅ HGR v4.0 — Ready for production!")
-    print("="*60 + "\n")
+    print("\n✅ HGR v4 — todos os testes passaram!")

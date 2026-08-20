@@ -1,522 +1,267 @@
-# 🧠 HGR - Hierarchical Grounded Reasoning
+# HGR — Hierarchical Grounded Reasoning
 
-**A persistent, intelligent memory system for AI agents.**
+**HGR** is a dependency-free, persistent memory system for AI agents. It combines an SQLite database in WAL mode with in-memory caches so a host application can retain chat history, user facts, relevant reasoning steps, and scheduled-job state across restarts.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-blue.svg)](https://www.python.org/)
-[![Production Ready](https://img.shields.io/badge/Status-Production%20Ready-green.svg)]()
+> HGR is a library. It stores and retrieves state locally; the host application remains responsible for calling an LLM and for providing a safe executor for scheduled work.
 
----
+| Capability | HGR v4.0 behavior |
+|---|---|
+| Conversation memory | Stores per-user chat history in SQLite and lazily rebuilds the RAM cache. |
+| User facts | Stores key–value facts, supports search/recall, and extracts selected facts with local regex patterns. |
+| Context retrieval | Keeps recent reasoning steps in RAM and persists important steps for cross-session retrieval. |
+| Prompt enrichment | Adds known facts and relevant prior steps to a host application's base system prompt. |
+| Scheduling | Provides an `asyncio` scheduler with interval and limited five-field cron expressions. |
+| Dependencies | Uses only Python's standard library. |
 
-## 🎯 What is HGR?
+## Requirements and setup
 
-HGR solves the **memory problem** in AI agents: they're usually **amnesiacs**. With HGR, your agent:
-
-✅ **Never forgets** user context (100% persistent SQLite)  
-✅ **Learns automatically** facts from conversations  
-✅ **Enriches prompts** with relevant knowledge  
-✅ **Handles multiple users** with full isolation  
-✅ **Schedules tasks** with built-in Cron support  
-✅ **Zero latency** in most cases (intelligent caching)  
-
-### Before HGR
-```
-User: "Remember my project from last week?"
-Bot: "Sorry, I have no context..."
-```
-
-### With HGR
-```
-User: "Remember my project from last week?"
-Bot: "Sure! You were working on AI cognitive architecture in Python..."
-[Context automatically injected from persistent memory]
-```
-
----
-
-## 🚀 Quick Start
-
-### Installation
+HGR supports **Python 3.10+** and uses only the standard library. Clone the repository and run your application from the repository root, or otherwise place the repository root on `PYTHONPATH`.
 
 ```bash
-# 1. Copy HGR.py to your project
-cp HGR.py your_project/
+git clone https://github.com/RokoOfficial/HGR.git
+cd HGR
+python -m py_compile HGR/*.py
+```
 
-# 2. Import and use
+The package exports its public API from `HGR/__init__.py`:
+
+```python
+from HGR import MemoryConfig, MemoryEnhancedAgent
+
+agent = MemoryEnhancedAgent(
+    MemoryConfig(db_path="agent_memory.db")
+)
+```
+
+## Quick start
+
+The following example records a conversation, captures a fact, records an agent step, and builds an enriched prompt for the next request.
+
+```python
 from HGR import MemoryEnhancedAgent
 
 agent = MemoryEnhancedAgent()
-```
+user_id = "user_001"
 
-### Basic Usage
+agent.add_chat_message(user_id, "user", "My name is Ana and I work with Python.")
+agent.add_chat_message(user_id, "assistant", "Nice to meet you, Ana.")
 
-```python
-from HGR import MemoryEnhancedAgent
-
-# Initialize
-agent = MemoryEnhancedAgent()
-user_id = "carlos_123"
-
-# 1. Enrich your system prompt with context
-base_prompt = "You are a helpful assistant."
-enriched = agent.get_enhanced_system_prompt(
-    user_id, 
-    user_query, 
-    base_prompt
-)
-# Now enriched contains: base_prompt + facts + context steps
-
-# 2. Save the conversation
-agent.add_chat_message(user_id, "user", "Hi, I'm Carlos")
-agent.add_chat_message(user_id, "assistant", "Hi Carlos!")
-
-# 3. Extract facts automatically (agent learns!)
-agent.extract_and_store_facts(
+# Extract selected facts with local regexes. Call after a completed turn.
+created_keys = agent.extract_and_store_facts(
     user_id,
-    "Hi, I'm Carlos and I work with Python",
-    "Nice to meet you, Carlos!"
+    "My name is Ana and I work with Python.",
+    "Nice to meet you, Ana.",
 )
-# Automatically extracts: nome="Carlos", linguagem_preferida="Python"
 
-# 4. Get stats
-stats = agent.get_stats(user_id)
-print(stats)  # {'chat_history_count': 2, 'facts': {...}, ...}
-```
-
-### Integration with LLM
-
-```python
-import anthropic
-
-def chat(user_id, user_message):
-    agent = MemoryEnhancedAgent()
-    
-    # Get enriched system prompt
-    base_system = "You are a helpful assistant that remembers users."
-    system = agent.get_enhanced_system_prompt(
-        user_id,
-        user_message,
-        base_system
-    )
-    
-    # Get chat history
-    messages = agent.get_chat_history(user_id) + [
-        {"role": "user", "content": user_message}
-    ]
-    
-    # Call LLM with enriched context
-    client = anthropic.Anthropic()
-    response = client.messages.create(
-        model="claude-3-sonnet-20240229",
-        max_tokens=1024,
-        system=system,  # Includes facts + context!
-        messages=messages
-    )
-    
-    reply = response.content[0].text
-    
-    # Save conversation
-    agent.add_chat_message(user_id, "user", user_message)
-    agent.add_chat_message(user_id, "assistant", reply)
-    
-    # Agent learns automatically
-    agent.extract_and_store_facts(user_id, user_message, reply)
-    
-    return reply
-```
-
----
-
-## 📚 Core Concepts
-
-### Memory Hierarchy
-
-```
-┌─────────────────────┐
-│   System Prompt     │ ← Enriched with facts + context
-│  + Chat History     │ ← Last N messages for LLM
-│  + Facts (injected) │ ← Relevant user knowledge
-│  + Context Steps    │ ← Previous reasoning
-└─────────────────────┘
-         ↓ LLM
-    Your Agent
-         ↓
-┌─────────────────────────────────────────────┐
-│         HGRDatabase (SQLite)                │
-├─────────────────────────────────────────────┤
-│ • chat_log        - All conversations       │
-│ • facts           - User knowledge          │
-│ • context_steps   - Reasoning history       │
-│ • cron_jobs       - Scheduled tasks         │
-└─────────────────────────────────────────────┘
-```
-
-### 4 Main Components
-
-| Component | Purpose | Persistence |
-|-----------|---------|-------------|
-| **ChatHistoryManager** | Store/retrieve conversations | ✅ 100% |
-| **FactsManager** | Learn & store user facts | ✅ 100% |
-| **ContextStepsManager** | Track agent reasoning | ✅ 100% |
-| **CronManager** | Schedule periodic tasks | ✅ 100% |
-
----
-
-## 🔧 API Reference
-
-### Chat History
-
-```python
-# Save message
-agent.add_chat_message(user_id, "user", "Hello!")
-agent.add_chat_message(user_id, "assistant", "Hi there!")
-
-# Get history for LLM (last 40 by default)
-messages = agent.get_chat_history(user_id, last_n=20)
-
-# Clear
-agent.clear_chat_history(user_id)  # Returns count deleted
-```
-
-### System Prompt (THE MAGIC)
-
-```python
-# Enriches prompt with facts + context
-enriched = agent.get_enhanced_system_prompt(
-    user_id, 
-    query,           # Current user query (for relevance scoring)
-    base_prompt      # Your base system prompt
-)
-# Returns: base_prompt + [FACTS] + [CONTEXT STEPS]
-```
-
-### Facts (Auto-Learning)
-
-```python
-# Manual storage
-agent.store_fact(user_id, "preferred_language", "Python", importance=0.9)
-
-# Auto extraction
-extracted = agent.extract_and_store_facts(
-    user_id,
-    user_message,
-    bot_response
-)
-# Automatically extracts: names, languages, projects, locations, emails
-
-# Retrieval
-facts = agent.get_user_facts(user_id)  # All facts
-fact = agent.facts.get(user_id, "preferred_language")
-
-# Search
-results = agent.facts.search(user_id, "Python")
-
-# Delete
-agent.facts.delete(user_id, key="old_project")
-agent.facts.delete(user_id, category="temp", delete_all=True)
-```
-
-### Context Steps (Reasoning Tracking)
-
-```python
-# Record a reasoning step
-agent.record_step(user_id, "How to install requests?", {
-    'thought': 'User wants to install Python requests library',
-    'confidence': 0.95,
-    'action': 'code_execution',
-    'tool': 'bash_tool',
-    'result': 'Successfully installed',
+agent.record_step(user_id, "How should I organize this service?", {
+    "thought": "The user needs a maintainable API layout.",
+    "action": "final_answer",
+    "confidence": 0.90,
+    "result": "Recommended a layered service structure.",
 })
-# These are automatically injected into prompts for context
+
+base_prompt = "You are a helpful assistant."
+system_prompt = agent.get_enhanced_system_prompt(
+    user_id,
+    "How should I organize this service?",
+    base_prompt,
+)
+
+print(created_keys)
+print(system_prompt)
 ```
 
-### Scheduled Tasks (Crons)
+## Architecture
 
-```python
-import asyncio
+HGR uses a single SQLite file by default (`agent_memory.db`). SQLite WAL mode allows a reader to continue while another connection writes, subject to SQLite's normal locking constraints.
 
-async def main():
-    agent = MemoryEnhancedAgent()
-    
-    # Define what executes crons
-    async def executor(job):
-        if job.task_type == "agent":
-            # Call your LLM with job.task as prompt
-            return "LLM response"
-        elif job.task_type == "shell":
-            # Execute shell command
-            import subprocess
-            return subprocess.run(job.task, shell=True, capture_output=True).stdout
-        return "?"
-    
-    agent.set_cron_executor(executor)
-    
-    # Create cron
-    daily_report = agent.crons.create(
-        user_id="carlos_123",
-        name="Daily Report",
-        schedule="cron:0 8 * * *",  # 8am every day
-        task_type="agent",
-        task="Generate daily summary of user activity"
-    )
-    
-    # Execute now (for testing)
-    result = await agent.crons.run_now(daily_report.id, "carlos_123")
-    
-    # Start scheduler (runs forever in background)
-    await agent.start_cron_scheduler()
-
-asyncio.run(main())
+```text
+MemoryEnhancedAgent
+        │
+        ▼
+HierarchicalMemoryManager
+ ├── ChatHistoryManager
+ ├── FactsManager
+ ├── ContextStepsManager
+ └── CronManager
+        │
+        ▼
+HGRDatabase (SQLite / WAL)
 ```
 
-### Statistics
+| Store | Purpose | Retention behavior |
+|---|---|---|
+| `chat_log` | Per-user conversation history | Keeps the most recent `max_chat_history` rows per user. |
+| `facts` | Persistent user or project facts | Retained until explicitly deleted. |
+| `context_steps` | Important reasoning/action steps | Persisted only when computed importance meets the configured threshold. |
+| `cron_jobs` | Scheduled-job definitions and state | Retained until explicitly deleted. |
+| `cron_log` | Scheduled-job execution history | Retained until managed by the host application. |
 
-```python
-stats = agent.get_stats(user_id)
-# Returns:
-# {
-#   "chat_history_count": 42,
-#   "facts": {
-#       "total": 8,
-#       "by_category": {
-#           "auto_extracted": 5,
-#           "general": 3
-#       }
-#   },
-#   "context_steps": 15,
-#   "cron_jobs": 2
-# }
-```
-
----
-
-## 📖 Full Documentation
-
-See **[HGR_ARCHITECTURE.md](./HGR_ARCHITECTURE.md)** for:
-- Complete architecture deep-dive
-- Detailed scoring algorithm
-- Advanced configuration
-- Best practices
-- Troubleshooting guide
-- FAQ
-
----
-
-## 💾 Database Schema
-
-HGR uses a single SQLite database with 4+2 tables:
-
-```sql
-chat_log          -- All messages (100% persistent)
-facts             -- User knowledge (auto-extracted)
-context_steps     -- Agent reasoning (auto-tracked)
-cron_jobs         -- Scheduled tasks
-cron_log          -- Cron execution history
-```
-
-**Automatic cleanup:**
-- Chat history: Keep last 200/user
-- Facts: Keep all (no limit)
-- Context steps: Keep last session
-- Cron jobs: Keep indefinitely
-
----
-
-## 🎯 Real-World Example
-
-Complete chatbot with memory:
-
-```python
-import anthropic
-from HGR import MemoryEnhancedAgent
-
-agent = MemoryEnhancedAgent()
-
-def chatbot_loop():
-    user_id = "user_001"
-    
-    system_base = """You are ALEX, a helpful assistant.
-You remember users and provide personalized help.
-You have access to complete conversation history and user facts."""
-
-    print("💬 ALEX Chatbot (type 'quit' to exit)\n")
-    
-    while True:
-        user_input = input("You: ").strip()
-        if user_input.lower() in ['quit', 'exit']:
-            break
-        
-        # 1. Get enriched prompt
-        system = agent.get_enhanced_system_prompt(
-            user_id, user_input, system_base
-        )
-        
-        # 2. Get history
-        messages = agent.get_chat_history(user_id) + [
-            {"role": "user", "content": user_input}
-        ]
-        
-        # 3. Call Claude
-        client = anthropic.Anthropic()
-        response = client.messages.create(
-            model="claude-3-sonnet-20240229",
-            max_tokens=1024,
-            system=system,
-            messages=messages
-        )
-        
-        reply = response.content[0].text
-        
-        # 4. Save & learn
-        agent.add_chat_message(user_id, "user", user_input)
-        agent.add_chat_message(user_id, "assistant", reply)
-        agent.extract_and_store_facts(user_id, user_input, reply)
-        
-        print(f"\nALEX: {reply}\n")
-
-if __name__ == "__main__":
-    chatbot_loop()
-```
-
----
-
-## ⚙️ Configuration
+## Configuration
 
 ```python
 from HGR import MemoryConfig, MemoryEnhancedAgent
 
 config = MemoryConfig(
-    db_path="my_memory.db",           # Where to store SQLite
-    short_term_size=30,               # RAM cache size (short)
-    medium_term_size=100,             # RAM cache size (medium)
-    max_chat_history=200,             # Keep last N messages
-    chat_history_to_llm=40,           # Send N messages to LLM
-    max_facts_in_prompt=20,           # Max facts to inject
-    cron_tick_interval=30,            # Cron check frequency (sec)
+    db_path="data/agent_memory.db",
+    short_term_size=30,
+    short_term_ttl=3600,
+    medium_term_size=100,
+    medium_term_ttl=86400,
+    min_relevance_score=0.05,
+    importance_threshold=0.30,
+    max_chat_history=200,
+    chat_history_to_llm=40,
+    max_facts_in_prompt=20,
+    cron_tick_interval=30,
 )
-
 agent = MemoryEnhancedAgent(config)
 ```
 
----
+| Setting | Default | Meaning |
+|---|---:|---|
+| `db_path` | `agent_memory.db` | Path to the SQLite database. |
+| `short_term_size` | `30` | Maximum RAM reasoning steps cached per user. |
+| `short_term_ttl` | `3600` | Short-term TTL configuration in seconds. |
+| `medium_term_size` | `100` | Medium-term configuration capacity. |
+| `medium_term_ttl` | `86400` | Medium-term TTL configuration in seconds. |
+| `min_relevance_score` | `0.05` | Minimum Jaccard-based relevance score before fallback retrieval. |
+| `importance_threshold` | `0.30` | Minimum computed importance required to persist a context step. |
+| `max_chat_history` | `200` | Maximum stored chat messages per user. |
+| `chat_history_to_llm` | `40` | Default number of history messages returned to the host application. |
+| `max_facts_in_prompt` | `20` | Maximum facts formatted into the prompt context. |
+| `cron_tick_interval` | `30` | Scheduler polling interval in seconds. |
 
-## 🔐 Privacy & Data
+## Public API
 
-- **Local storage**: Everything in SQLite by default
-- **No external calls**: HGR is pure Python
-- **GDPR compliant**: Easy data deletion
-  ```python
-  # Right to be forgotten
-  agent.clear_chat_history(user_id)
-  agent.facts.delete(user_id, delete_all=True)
-  ```
+### Chat history and prompt enrichment
 
----
-
-## 🚨 Troubleshooting
-
-**"Facts not being injected"**
 ```python
-# Check if facts exist
-facts = agent.get_user_facts(user_id)
-if not facts:
-    print("No facts yet. Extract with extract_and_store_facts()")
+agent.add_chat_message(user_id, "user", "Hello")
+agent.add_chat_message(user_id, "assistant", "Hello. How can I help?")
 
-# Check relevance scoring
-from HGR import RelevanceScorer
-score = RelevanceScorer.jaccard("query text", "fact text")
-print(f"Relevance score: {score}")  # Must be > 0.05
-```
+messages = agent.get_chat_history(user_id, last_n=20)
+deleted_count = agent.clear_chat_history(user_id)
 
-**"Database is locked"**
-```python
-# Already fixed with WAL mode, but can increase timeout:
-agent.db.conn.execute("PRAGMA busy_timeout = 10000")
-```
-
-**"Memory keeps growing"**
-```python
-# Cleanup old facts by category
-agent.facts.delete(user_id, category="temp")
-
-# Or delete old steps
-agent.db.execute(
-    "DELETE FROM context_steps WHERE timestamp < ?",
-    (time.time() - 30*24*3600,)  # 30 days ago
+system_prompt = agent.get_enhanced_system_prompt(
+    user_id, query, base_prompt
 )
 ```
 
-See **[HGR_ARCHITECTURE.md](./HGR_ARCHITECTURE.md#troubleshooting)** for more.
+`get_enhanced_system_prompt` returns `base_prompt` unchanged when no stored facts or context steps are available. Otherwise, it appends a facts block and relevant prior-step context.
 
----
+### Facts
 
-## 📊 Performance
+```python
+agent.store_fact(
+    user_id,
+    key="preferred_language",
+    value="Python",
+    importance=0.90,
+    category="preference",
+    tags=["language"],
+)
 
-Typical usage:
-- **Add message**: ~2ms (SQLite insert)
-- **Get history**: ~1ms (cache hit) / ~5ms (DB load)
-- **Store fact**: ~3ms
-- **Extract facts**: ~5ms (regex matching)
-- **Build prompt**: ~2ms (cache + relevance scoring)
-
-**Storage**:
-- Per user per year: ~2-5 MB (depends on message volume)
-- 1000 users, 1 year: ~10-50 MB total
-
----
-
-## 🤝 Contributing
-
-Issues and PRs welcome!
-
-```bash
-# Development
-pip install pytest
-pytest tests/
-
-# Code style
-black HGR.py
+facts = agent.get_user_facts(user_id)
+selected = agent.facts.recall(
+    user_id, category="preference", min_importance=0.50
+)
+search_results = agent.facts.search(user_id, "Python")
+agent.facts.delete(user_id, key="preferred_language")
 ```
 
----
+`extract_and_store_facts` applies built-in Portuguese/English-oriented regular expressions for selected names, programming-language preferences, active projects, locations, email addresses, and professions. It performs no network calls and returns only **newly created** fact keys; an existing fact may still be updated.
 
-## 📄 License
+### Context steps
 
-MIT License - Free for commercial use.
+```python
+agent.record_step(user_id, "How do I add authentication?", {
+    "thought": "Explain the selected authentication flow.",
+    "action": "tool_call",
+    "confidence": 0.85,
+    "tool": "documentation_search",
+    "result": "Retrieved the framework authentication guide.",
+})
+```
 
----
+HGR computes step importance from confidence, selected keywords, and the presence of a result. Steps at or above `importance_threshold` are persisted. Retrieval first considers keyword relevance; if no scored candidate exists, it falls back to the most recent persisted steps for that user.
 
-## 🎓 Learn More
+### Scheduled jobs
 
-- **[Full Architecture Documentation](./HGR_ARCHITECTURE.md)** - Deep dive into design
-- **[API Examples](./examples/)** - Code snippets
-- **[Database Schema](./HGR_ARCHITECTURE.md#banco-de-dados)** - SQLite details
+The scheduler does not execute commands itself. Register an async executor in the host application, validate task data there, and ensure it enforces the application's authorization and security policy.
 
----
+```python
+import asyncio
+from HGR import MemoryEnhancedAgent
 
-## 💡 Quick Tips
+async def executor(job):
+    # Validate job.task_type and job.task before performing any work.
+    if job.task_type != "agent":
+        raise ValueError("Only agent jobs are enabled by this host")
+    return f"Handled scheduled task: {job.task}"
 
-1. **Always enrich prompts** - Use `get_enhanced_system_prompt()`
-2. **Extract facts early** - Call after each response
-3. **Use importance levels** - Critical facts = 0.9+
-4. **Monitor stats** - Check growth with `get_stats()`
-5. **Backup your DB** - SQLite is a file, just copy it
+async def main():
+    agent = MemoryEnhancedAgent()
+    agent.set_cron_executor(executor)
 
----
+    job = agent.crons.create(
+        user_id="user_001",
+        name="Daily summary",
+        description="Create a daily activity summary",
+        schedule="cron:0 8 * * *",
+        task_type="agent",
+        task="Create a summary of today's activity.",
+    )
 
-## 🎯 What's Next?
+    result = await agent.crons.run_now(job.id, "user_001")
+    print(result)  # {"status": "executed", "last_output": "..."}
 
-- [x] Core memory system
-- [x] Fact extraction
-- [x] Context injection
-- [x] Multi-user support
-- [x] Cron scheduling
-- [ ] Vector embeddings for similarity search
-- [ ] Automatic summarization
-- [ ] Multi-database support (PostgreSQL, etc)
+    await agent.start_cron_scheduler()
+    # Keep the host application's event loop alive while scheduling is needed.
 
----
+asyncio.run(main())
+```
 
-**Built for cognitive systems engineering 🧠**
+| Schedule format | Example | Meaning |
+|---|---|---|
+| Seconds interval | `every:30s` | Runs every 30 seconds. |
+| Minutes interval | `every:5m` | Runs every five minutes. |
+| Hours interval | `every:2h` | Runs every two hours. |
+| Days interval | `every:1d` | Runs every day. |
+| Five-field cron | `cron:0 8 * * *` | Runs at 08:00 local server time. |
 
-Made with ❤️ for agents that remember.
+The built-in cron parser supports wildcards and fixed values. It does not support cron ranges, lists, or step expressions.
+
+## Operational notes
+
+HGR stores data locally in the database path you configure. The library does not contact external services. Host applications should protect the database file, isolate `user_id` values appropriately, validate scheduled tasks before execution, and define retention or deletion routines appropriate for their environment.
+
+To erase one user's main stored data, clear their chat history and delete their facts. Context steps and scheduled-job records can be removed with application-owned SQL or management flows.
+
+```python
+agent.clear_chat_history(user_id)
+agent.facts.delete(user_id, delete_all=True)
+```
+
+## Documentation
+
+The detailed design and examples are maintained alongside the module:
+
+| Document | Description |
+|---|---|
+| [Architecture reference](HGR/docs/hgr_arquitetura.md) | Components, database schema, retrieval behavior, and scheduler lifecycle. |
+| [Practical examples](HGR/docs/exemplos.md) | Focused integration examples for chat, facts, context steps, and scheduled jobs. |
+| [License](LICENSE) | MIT License. |
+
+## Development checks
+
+```bash
+python -m py_compile HGR/*.py
+python HGR/hgr.py
+```
+
+The direct module run exercises local chat, fact, context, and scheduled-job behavior with a temporary SQLite database.
+
+## License
+
+This project is released under the [MIT License](LICENSE).

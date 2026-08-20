@@ -315,100 +315,50 @@ example_custom_facts()
 
 ```python
 """
-Schedule and execute periodic tasks.
+Schedule and execute a task through an application-controlled executor.
 """
 
 import asyncio
 from HGR import MemoryEnhancedAgent
 
+
 async def example_crons():
-    """Scheduled task examples."""
-    
+    """Create, inspect, execute, and toggle a scheduled agent task."""
     agent = MemoryEnhancedAgent()
     user_id = "cron_user"
-    
-    print("=== Scheduled Tasks (Crons) ===\n")
-    
-    # 1. Define executor (what runs the cron)
-    async def my_executor(job):
-        """Custom executor for this user."""
-        print(f"  🔄 Executing: {job.name}")
-        print(f"     Task: {job.task}")
-        
-        if job.task_type == "agent":
-            # In real app, call LLM
-            return f"✓ {job.name} completed"
-        elif job.task_type == "shell":
-            import subprocess
-            result = subprocess.run(job.task, shell=True, capture_output=True, text=True)
-            return result.stdout or result.stderr
-        elif job.task_type == "http":
-            # In real app, make HTTP request
-            return f"✓ Called {job.task}"
-        return "?"
-    
-    agent.set_cron_executor(my_executor)
-    
-    # 2. Create crons
-    print("Creating scheduled tasks...\n")
-    
-    daily_report = agent.crons.create(
-        user_id,
-        name="Daily Report",
-        description="Generate daily summary",
-        schedule="cron:0 8 * * *",  # 8am every day
-        task_type="agent",
-        task="Summarize user activity and send report"
-    )
-    
-    health_check = agent.crons.create(
-        user_id,
-        name="Health Check",
-        description="Monitor system health",
-        schedule="every:5m",  # Every 5 minutes
-        task_type="shell",
-        task="echo 'System healthy'"
-    )
-    
-    sync_data = agent.crons.create(
-        user_id,
-        name="Data Sync",
-        description="Sync with external service",
-        schedule="every:1h",  # Every hour
-        task_type="http",
-        task="https://api.example.com/sync"
-    )
-    
-    print(f"✓ Created 3 cron jobs\n")
-    
-    # 3. List crons
-    print("Active crons:")
-    jobs = agent.crons.get_by_user(user_id)
-    for job in jobs:
-        print(f"  • {job.name}")
-        print(f"    Schedule: {job.schedule}")
-        print(f"    Next run: {agent.crons.format_next_run(job)}\n")
-    
-    # 4. Execute now (testing)
-    print("Testing execution...\n")
-    
-    result1 = await agent.crons.run_now(daily_report.id, user_id)
-    print(f"Daily Report: {result1}\n")
-    
-    result2 = await agent.crons.run_now(health_check.id, user_id)
-    print(f"Health Check: {result2}\n")
-    
-    # 5. Pause cron
-    print("Pausing daily report...")
-    agent.crons.pause(daily_report.id, user_id)
-    print("✓ Paused\n")
-    
-    # 6. Resume cron
-    print("Resuming daily report...")
-    agent.crons.resume(daily_report.id, user_id)
-    print("✓ Resumed\n")
 
-# Run async example
+    async def my_executor(job):
+        # The host application must validate task type and content before work.
+        if job.task_type != "agent":
+            raise ValueError("Only agent tasks are enabled by this host")
+        return f"Completed scheduled task: {job.name}"
+
+    agent.set_cron_executor(my_executor)
+
+    daily_report = agent.crons.create(
+        user_id=user_id,
+        name="Daily Report",
+        description="Generate a daily activity summary",
+        schedule="cron:0 8 * * *",
+        task_type="agent",
+        task="Summarize user activity and prepare a report.",
+    )
+
+    print("Active jobs:")
+    for job in agent.crons.list_jobs(user_id, status="active"):
+        print(f"- {job.name}: {agent.crons.format_next_run(job)}")
+
+    result = await agent.crons.run_now(daily_report.id, user_id)
+    print(result["status"])
+    print(result["last_output"])
+
+    paused = agent.crons.toggle(daily_report.id, user_id)
+    print(f"Job status after first toggle: {paused.status}")
+
+    active = agent.crons.toggle(daily_report.id, user_id)
+    print(f"Job status after second toggle: {active.status}")
+
+
 asyncio.run(example_crons())
 ```
 
@@ -740,14 +690,9 @@ example_performance()
 ## Running All Examples
 
 ```bash
-# Run single example
-python -c "from examples import example_simple_chatbot; example_simple_chatbot()"
-
-# Or save as separate files and run
-python example_1_simple.py
-python example_2_multiuser.py
-python example_3_claude.py
-# ... etc
+# From the repository root, copy a selected code block into a Python file.
+# The repository root must remain on the import path.
+PYTHONPATH=. python examples/example_simple.py
 ```
 
 ---
@@ -760,4 +705,4 @@ python example_3_claude.py
 4. **Optimize** - Example 9 shows performance
 5. **Debug** - Example 8 handles edge cases
 
-See **[HGR_ARCHITECTURE.md](./HGR_ARCHITECTURE.md)** for deep documentation.
+See **[the architecture reference](hgr_arquitetura.md)** for implementation details, API migration notes, and operational guidance.
